@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -23,17 +24,21 @@
             font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             background: #ffffff;
             color: var(--ink);
+            position: fixed;          /* iPad Safari: stop the page itself scrolling/bouncing under the pen */
+            inset: 0;
             overflow: hidden;
             overscroll-behavior: none;
             user-select: none;
             -webkit-user-select: none;
         }
 
+        /* Size is set from JavaScript to exactly match the drawing math. (100vw/100vh can be
+           taller than the visible area on iPad Safari, which stretched the canvas and made
+           ink land below the pencil tip.) */
         canvas {
             position: fixed;
-            inset: 0;
-            width: 100vw;
-            height: 100vh;
+            left: 0;
+            top: 0;
             display: block;
         }
         #board { touch-action: none; } /* we handle scroll/zoom gestures ourselves */
@@ -521,9 +526,16 @@
                 c.width = Math.round(W * dpr);
                 c.height = Math.round(H * dpr);
             }
+            // CSS size = exactly the pixel size ÷ dpr, so a screen point and the ink line up 1:1
+            board.style.width = (board.width / dpr) + 'px';
+            board.style.height = (board.height / dpr) + 'px';
             requestRender(true);
         }
         window.addEventListener('resize', resize);
+        window.addEventListener('orientationchange', () => setTimeout(resize, 300));
+        if (window.visualViewport) visualViewport.addEventListener('resize', () => {
+            if (window.innerWidth !== W || window.innerHeight !== H) resize();
+        });
 
         function applyView(c) {
             const k = dpr * view.scale;
@@ -726,7 +738,15 @@
                     break;
                 case 'pencil': {
                     const w = widthFor('pencil', s.s);
-                    c.strokeStyle = grainPattern(c, s.c);
+                    const pat = grainPattern(c, s.c);
+                    // Keep the grain fine at any zoom (otherwise at 1000% each grain dot is a big blurry block)
+                    if (pat.setTransform && window.DOMMatrix) {
+                        const m = c.getTransform();
+                        const k = Math.hypot(m.a, m.b) || 1;
+                        const g = dpr / k;
+                        pat.setTransform(new DOMMatrix([g, 0, 0, g, 0, 0]));
+                    }
+                    c.strokeStyle = pat;
                     c.lineWidth = w;
                     c.globalAlpha = 0.9;
                     tracePath(c, s.p);
@@ -834,21 +854,36 @@
             c.restore();
         }
 
-        // Nearest grid point (square grid, or the isometric lattice when that grid is showing)
+        // When zoomed out, paintGrid skips grid points so they don't crowd together.
+        // This says how many grid squares apart the points you can SEE are, using the same rules,
+        // so snapping always lands on a dot/line that's actually drawn.
+        function gridFactor() {
+            const z = view.scale;
+            let f = 1;
+            if (state.grid === 'graph') { while (GRID * z * f < 7) f *= 5; }
+            else if (state.grid === 'iso') { while (ISO_H * z * f < 10) f *= 2; }
+            else { while (GRID * z * f < 14) f *= 2; }
+            return f;
+        }
+
+        // Nearest visible grid point (square grid, or the isometric lattice when that grid is showing)
         function snapPoint(x, y) {
             if (!state.snap) return [x, y];
+            const f = gridFactor();
+            const G = GRID * f;
             if (state.grid === 'iso') {
+                const IH = ISO_H * f;
                 let best = [x, y], bd = Infinity;
-                const i0 = Math.round(x / ISO_H);
+                const i0 = Math.round(x / IH);
                 for (let i = i0 - 1; i <= i0 + 1; i++) {
-                    const px = i * ISO_H;
-                    const py = Math.round((y - i * GRID / 2) / GRID) * GRID + i * GRID / 2;
+                    const px = i * IH;
+                    const py = Math.round((y - i * G / 2) / G) * G + i * G / 2;
                     const d = (px - x) ** 2 + (py - y) ** 2;
                     if (d < bd) { bd = d; best = [px, py]; }
                 }
                 return best;
             }
-            return [Math.round(x / GRID) * GRID, Math.round(y / GRID) * GRID];
+            return [Math.round(x / G) * G, Math.round(y / G) * G];
         }
 
         function renderCache() {
@@ -1938,29 +1973,62 @@
         // Some tablet drivers hand us pointers the browser refuses to capture; don't let that stop the stroke
         const capture = id => { try { board.setPointerCapture(id); } catch (err) { /* ignore */ } };
 
+        // Palm rejection: once an Apple Pencil (or any stylus) has been used, fingers never draw.
+        // One finger pans, two fingers pinch-zoom, and the pencil always wins over a resting palm.
+        let penSeen = false;
+        try { penSeen = localStorage.getItem('stuboard-pen') === '1'; } catch (err) { /* ignore */ }
+        let activeType = null;      // pointer type of the gesture in progress
+
         board.addEventListener('pointerdown', e => {
             closePopover();
             anim = null;
 
+            if (e.pointerType === 'pen') {
+                if (!penSeen) {
+                    penSeen = true;
+                    try { localStorage.setItem('stuboard-pen', '1'); } catch (err) { /* ignore */ }
+                    toast('Pencil detected — now only the pencil draws · fingers pan and pinch-zoom', 3500);
+                }
+                // A finger gesture (or a palm that started a stroke) must never block the pencil
+                if (mode === 'pinch' || mode === 'pinch-done' || (mode && activeType === 'touch')) {
+                    if (mode === 'draw') cancelStroke();
+                    cancelSelectGesture();
+                    mode = null;
+                    pinch = null;
+                    activePointer = null;
+                    updateCursorStyle();
+                }
+            }
+
             if (e.pointerType === 'touch') {
                 touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
                 cursor.style.display = 'none';
+                capture(e.pointerId);                // so we always hear when this finger lifts
+                if (mode && activeType === 'pen') return;   // palm resting while the pencil works
                 if (touches.size === 2) {            // second finger → pinch-zoom / two-finger pan
                     if (mode === 'draw') cancelStroke();
                     cancelSelectGesture();
                     mode = 'pinch';
+                    activeType = 'touch';
                     const i = pinchInfo();
                     const [wx, wy] = toWorld(i.mx, i.my);
                     pinch = { d: i.d, scale: view.scale, wx, wy };
-                    capture(e.pointerId);
                     return;
                 }
                 if (touches.size > 2) return;
+                if (penSeen && !mode) {              // with a pencil around, one finger pans
+                    mode = 'pan';
+                    activeType = 'touch';
+                    activePointer = e.pointerId;
+                    panStart = { x: e.clientX, y: e.clientY, ox: view.ox, oy: view.oy };
+                    return;
+                }
             }
 
             if (mode) return;
             capture(e.pointerId);
             activePointer = e.pointerId;
+            activeType = e.pointerType;
 
             if (e.button === 1 || spaceHeld || state.tool === 'hand') {   // middle-drag, Space-drag or Hand tool
                 e.preventDefault();
@@ -2100,6 +2168,18 @@
 
         board.addEventListener('pointerup', onPointerUp);
         board.addEventListener('pointercancel', onPointerUp);
+
+        // Safety net: if iPadOS loses track of a finger (lifted over the toolbar, system gesture…),
+        // forget it anyway, so a "ghost finger" can't leave the board stuck in pinch mode
+        function forgetTouch(e) {
+            if (e.pointerType !== 'touch' || !touches.has(e.pointerId)) return;
+            touches.delete(e.pointerId);
+            if (mode === 'pinch' && touches.size < 2) mode = touches.size ? 'pinch-done' : null;
+            if (mode === 'pinch-done' && !touches.size) mode = null;
+        }
+        window.addEventListener('pointerup', e => setTimeout(() => forgetTouch(e), 0));
+        window.addEventListener('pointercancel', e => setTimeout(() => forgetTouch(e), 0));
+        board.addEventListener('lostpointercapture', e => setTimeout(() => forgetTouch(e), 0));
         board.addEventListener('pointerleave', () => { cursor.style.display = 'none'; });
         board.addEventListener('contextmenu', e => e.preventDefault());
 
