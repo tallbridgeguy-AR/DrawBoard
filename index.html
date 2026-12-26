@@ -357,6 +357,15 @@
         <input type="range" id="brushSize" min="1" max="50" value="5">
         <div class="size-preview"><span id="sizeDot"></span></div>
         <div class="pop-section">
+            <div class="pop-label">Smoothing <span class="hint">pen, pencil, highlighter · S</span></div>
+            <div class="seg" id="smoothSeg">
+                <button data-smooth="0">Off</button>
+                <button data-smooth="1">Low</button>
+                <button data-smooth="2" class="active">Med</button>
+                <button data-smooth="3">High</button>
+            </div>
+        </div>
+        <div class="pop-section">
             <div class="pop-label">Line style <span class="hint">shapes &amp; arrows · D</span></div>
             <div class="seg" id="dashSeg">
                 <button data-dash="0" class="active">Solid</button>
@@ -497,7 +506,72 @@
         const MAX_LAYER_PIXELS = 5e6;
 
         const state = { tool: 'pen', color: '#111827', size: 5, grid: 'dots', snap: false, dash: false,
-                        unitScale: 1, unit: 'cm', capGrid: true };
+                        unitScale: 1, unit: 'cm', capGrid: true, smooth: 2 };
+
+        // ---------- Stroke smoothing ----------
+        // Two stages: (1) while drawing, the line follows the pen through a time-based
+        // stabilizer, so hand wobble is filtered out the same way on a 60 Hz mouse or a
+        // 240 Hz Apple Pencil; (2) when the pen lifts, the stroke is simplified and its
+        // corners rounded off, so curves come out clean.
+        const SMOOTHABLE = new Set(['pen', 'pencil', 'highlighter']);
+        const SMOOTH_NAMES = ['Off', 'Low', 'Medium', 'High'];
+        const SMOOTH_TAU = [0, 10, 22, 40];         // stabilizer lag, ms
+        const SMOOTH_EPS = [0, 0.4, 0.8, 1.3];      // simplify tolerance, screen px
+        const SMOOTH_PASSES = [0, 1, 2, 2];          // corner-rounding passes
+
+        // Ramer–Douglas–Peucker: drop points that sit within eps of the line through their neighbours
+        function simplify(p, eps) {
+            const n = p.length / 2;
+            if (n < 3) return p;
+            const keep = new Uint8Array(n);
+            keep[0] = keep[n - 1] = 1;
+            const stack = [[0, n - 1]];
+            while (stack.length) {
+                const [a, b] = stack.pop();
+                const ax = p[2 * a], ay = p[2 * a + 1], bx = p[2 * b], by = p[2 * b + 1];
+                let best = -1, bd = eps;
+                for (let i = a + 1; i < b; i++) {
+                    const d = distToSeg(p[2 * i], p[2 * i + 1], ax, ay, bx, by);
+                    if (d > bd) { bd = d; best = i; }
+                }
+                if (best > 0) { keep[best] = 1; stack.push([a, best], [best, b]); }
+            }
+            const out = [];
+            for (let i = 0; i < n; i++) if (keep[i]) out.push(p[2 * i], p[2 * i + 1]);
+            return out;
+        }
+
+        // Chaikin corner cutting (keeps both ends where they are)
+        function roundCorners(p) {
+            const n = p.length / 2;
+            if (n < 3) return p;
+            const out = [p[0], p[1]];
+            for (let i = 0; i < n - 1; i++) {
+                const x0 = p[2 * i], y0 = p[2 * i + 1], x1 = p[2 * i + 2], y1 = p[2 * i + 3];
+                out.push(0.75 * x0 + 0.25 * x1, 0.75 * y0 + 0.25 * y1, 0.25 * x0 + 0.75 * x1, 0.25 * y0 + 0.75 * y1);
+            }
+            out.push(p[2 * n - 2], p[2 * n - 1]);
+            return out;
+        }
+
+        function finishSmoothing(s) {
+            const lvl = s._lvl;
+            // The stabilized tip trails the pen a little: ease it in to where the pen actually lifted
+            if (s._rx != null) {
+                for (let i = 0; i < 6; i++) {
+                    s._sx += (s._rx - s._sx) * 0.5;
+                    s._sy += (s._ry - s._sy) * 0.5;
+                    s.p.push(...toWorld(s._sx, s._sy));
+                }
+                s.p.push(...toWorld(s._rx, s._ry));
+            }
+            if (s.p.length >= 8) {
+                let p = simplify(s.p, SMOOTH_EPS[lvl] / view.scale);
+                for (let k = 0; k < SMOOTH_PASSES[lvl]; k++) p = roundCorners(p);
+                s.p = p;
+            }
+            for (const k of ['_sm', '_lvl', '_sx', '_sy', '_rx', '_ry', '_st']) delete s[k];
+        }
         const view = { ox: 0, oy: 0, scale: 1 };   // screen = world * scale + offset
 
         let W = window.innerWidth, H = window.innerHeight;
@@ -1320,6 +1394,15 @@
             state.dash = !!on;
             dashSeg.querySelectorAll('button').forEach(b => b.classList.toggle('active', +b.dataset.dash === +state.dash));
         }
+        const smoothSeg = $('smoothSeg');
+        function setSmooth(lvl) {
+            state.smooth = clamp(Math.round(+lvl) || 0, 0, 3);
+            smoothSeg.querySelectorAll('button').forEach(b => b.classList.toggle('active', +b.dataset.smooth === state.smooth));
+        }
+        smoothSeg.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+            setSmooth(b.dataset.smooth);
+            scheduleSave();
+        }));
         const dashSeg = $('dashSeg');
         dashSeg.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
             setDash(b.dataset.dash === '1');
@@ -1394,6 +1477,13 @@
             if (SHAPES.has(tool)) [x, y] = snapPoint(x, y);
             live = { t: tool, c: state.color, s: state.size, sh: e.shiftKey, p: [x, y], _done: 0, _erased: 0, maxSeg: 0 };
             if (SHAPES.has(tool) && state.dash) live.d = 1;
+            if (SMOOTHABLE.has(tool) && state.smooth > 0) {
+                live._lvl = state.smooth;
+                live._sm = SMOOTH_TAU[state.smooth];
+                live._sx = live._rx = e.clientX;
+                live._sy = live._ry = e.clientY;
+                live._st = e.timeStamp;
+            }
             lastShapeRect = null;
             mode = 'draw';
             requestRender();
@@ -1409,7 +1499,19 @@
                 const evs = co && co.length ? co : [e];
                 const minDist = 0.75 / view.scale;
                 for (const ev of evs) {
-                    const [x, y] = toWorld(ev.clientX, ev.clientY);
+                    let sx = ev.clientX, sy = ev.clientY;
+                    if (live._sm) {                  // stabilizer: glide toward the pen, wobble filtered out
+                        let dt = ev.timeStamp - live._st;
+                        if (!(dt > 0)) dt = 4;       // some browsers give coalesced samples one shared time
+                        dt = Math.min(dt, 50);
+                        live._st = ev.timeStamp;
+                        const a = 1 - Math.exp(-dt / live._sm);
+                        live._rx = sx; live._ry = sy;
+                        live._sx += (sx - live._sx) * a;
+                        live._sy += (sy - live._sy) * a;
+                        sx = live._sx; sy = live._sy;
+                    }
+                    const [x, y] = toWorld(sx, sy);
                     const n = live.p.length;
                     const d = Math.hypot(x - live.p[n - 2], y - live.p[n - 1]);
                     if (d >= minDist) { live.p.push(x, y); if (d > live.maxSeg) live.maxSeg = d; }
@@ -1431,12 +1533,15 @@
                     return;
                 }
             }
+            let oldBB = null;
+            if (s._lvl) { oldBB = bbox(s); finishSmoothing(s); }
             pushUndo();
             s.bb = bbox(s);
             strokes.push(s);
             applyView(cacheCtx);
             renderStroke(cacheCtx, s);
             cacheCtx.setTransform(1, 0, 0, 1, 0, 0);
+            if (oldBB) markDirty(worldRectToDevice(oldBB));   // clear the unsmoothed preview too
             markDirty(worldRectToDevice(s.bb));
             markDirty(lastShapeRect);
             requestRender();
@@ -2225,7 +2330,7 @@
         }
         function saveNow() {
             clearTimeout(saveTimer);
-            const head = JSON.stringify({ v: 2, view: { ...view }, grid: state.grid, snap: state.snap, dash: state.dash,
+            const head = JSON.stringify({ v: 2, view: { ...view }, grid: state.grid, snap: state.snap, dash: state.dash, smooth: state.smooth,
                                           unitScale: state.unitScale, unit: state.unit, capGrid: state.capGrid });
             const text = head.slice(0, -1) + ',"strokes":[' + strokes.map(strokeJSON).join(',') + ']}';
             try { localStorage.setItem(SAVE_KEY, text); }
@@ -2250,6 +2355,7 @@
                 state.grid = data.grid === false ? 'off' : GRID_MODES.includes(data.grid) ? data.grid : 'dots';
                 state.snap = !!data.snap;
                 state.dash = !!data.dash;
+                if (data.smooth != null && isFinite(data.smooth)) state.smooth = clamp(Math.round(data.smooth), 0, 3);
                 if (isFinite(data.unitScale) && data.unitScale > 0) state.unitScale = data.unitScale;
                 if (typeof data.unit === 'string') state.unit = data.unit;
                 if (data.capGrid === false) state.capGrid = false;
@@ -2299,6 +2405,7 @@
                 return;
             }
             if (k === 'd') { setDash(!state.dash); toast(state.dash ? 'Dashed lines on (shapes & arrows)' : 'Solid lines'); scheduleSave(); return; }
+            if (k === 's') { setSmooth((state.smooth + 1) % 4); toast('Smoothing: ' + SMOOTH_NAMES[state.smooth]); scheduleSave(); return; }
             if (k === '[') { setSize(state.size - (state.size > 10 ? 5 : 1)); return; }
             if (k === ']') { setSize(state.size + (state.size >= 10 ? 5 : 1)); return; }
             if (TOOL_KEYS[k]) setTool(TOOL_KEYS[k]);
@@ -2320,6 +2427,7 @@
         setGrid(state.grid);
         setSnap(state.snap);
         setDash(state.dash);
+        setSmooth(state.smooth);
         unitScaleEl.value = state.unitScale;
         unitNameEl.value = state.unit;
         capGridEl.checked = state.capGrid;
