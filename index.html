@@ -357,13 +357,9 @@
         <input type="range" id="brushSize" min="1" max="50" value="5">
         <div class="size-preview"><span id="sizeDot"></span></div>
         <div class="pop-section">
-            <div class="pop-label">Smoothing <span class="hint">pen, pencil, highlighter · S</span></div>
-            <div class="seg" id="smoothSeg">
-                <button data-smooth="0">Off</button>
-                <button data-smooth="1">Low</button>
-                <button data-smooth="2" class="active">Med</button>
-                <button data-smooth="3">High</button>
-            </div>
+            <div class="pop-label">Smoothing <span id="smoothValue">5</span></div>
+            <input type="range" id="smoothRange" min="0" max="10" step="1" value="5">
+            <div class="pop-label" style="margin:2px 0 0"><span class="hint">Off</span><span class="hint">Max · S</span></div>
         </div>
         <div class="pop-section">
             <div class="pop-label">Line style <span class="hint">shapes &amp; arrows · D</span></div>
@@ -506,18 +502,67 @@
         const MAX_LAYER_PIXELS = 5e6;
 
         const state = { tool: 'pen', color: '#111827', size: 5, grid: 'dots', snap: false, dash: false,
-                        unitScale: 1, unit: 'cm', capGrid: true, smooth: 2 };
+                        unitScale: 1, unit: 'cm', capGrid: true, smooth: 5 };
 
-        // ---------- Stroke smoothing ----------
-        // Two stages: (1) while drawing, the line follows the pen through a time-based
-        // stabilizer, so hand wobble is filtered out the same way on a 60 Hz mouse or a
-        // 240 Hz Apple Pencil; (2) when the pen lifts, the stroke is simplified and its
-        // corners rounded off, so curves come out clean.
+        // ---------- Stroke smoothing (0 = off … 10 = max) ----------
+        // Two stages:
+        //  1. While drawing — a "pulled string" stabilizer: the ink point hangs behind the
+        //     pen on an invisible string and only moves when the pen pulls the string tight,
+        //     so wobble smaller than the string never reaches the line. A light time-based
+        //     glide on top removes jitter (same feel on a mouse or a 240 Hz Apple Pencil).
+        //  2. When the pen lifts — the whole stroke is evened out along its length
+        //     (Gaussian smoothing), which straightens wavy lines and rounds lumpy curves,
+        //     then extra points are dropped. Both ends stay exactly where you put them.
         const SMOOTHABLE = new Set(['pen', 'pencil', 'highlighter']);
-        const SMOOTH_NAMES = ['Off', 'Low', 'Medium', 'High'];
-        const SMOOTH_TAU = [0, 10, 22, 40];         // stabilizer lag, ms
-        const SMOOTH_EPS = [0, 0.4, 0.8, 1.3];      // simplify tolerance, screen px
-        const SMOOTH_PASSES = [0, 1, 2, 2];          // corner-rounding passes
+        const smoothT = v => clamp(v, 0, 10) / 10;
+        const smoothString = v => 16 * Math.pow(smoothT(v), 1.3);   // string length, screen px
+        const smoothTau = v => 6 + 24 * smoothT(v);                 // glide lag, ms
+        const smoothSigma = v => 14 * smoothT(v);                   // lift-time smoothing width, screen px
+
+        // Even spacing along the stroke (needed so smoothing treats fast and slow parts alike)
+        function resample(p, h) {
+            const n = p.length / 2;
+            if (n < 2) return p.slice();
+            const out = [p[0], p[1]];
+            let carry = 0;
+            for (let i = 1; i < n; i++) {
+                const ax = p[2 * i - 2], ay = p[2 * i - 1], bx = p[2 * i], by = p[2 * i + 1];
+                const L = Math.hypot(bx - ax, by - ay);
+                let d = h - carry;
+                while (d <= L) {
+                    const t = d / L;
+                    out.push(ax + (bx - ax) * t, ay + (by - ay) * t);
+                    d += h;
+                }
+                carry = L - (d - h);
+            }
+            const lx = p[2 * n - 2], ly = p[2 * n - 1];
+            const m = out.length;
+            if (out[m - 2] !== lx || out[m - 1] !== ly) out.push(lx, ly);
+            return out;
+        }
+
+        // Gaussian smoothing; the window shrinks near the ends so both ends stay pinned
+        function gaussSmooth(p, sigma) {
+            const n = p.length / 2;
+            if (n < 3 || sigma < 0.5) return p;
+            const R = Math.ceil(sigma * 2.5);
+            const w = [];
+            for (let k = 0; k <= R; k++) w.push(Math.exp(-(k * k) / (2 * sigma * sigma)));
+            const out = new Array(p.length);
+            for (let i = 0; i < n; i++) {
+                const r = Math.min(R, i, n - 1 - i);
+                let sx = p[2 * i] * w[0], sy = p[2 * i + 1] * w[0], sw = w[0];
+                for (let k = 1; k <= r; k++) {
+                    sx += (p[2 * (i - k)] + p[2 * (i + k)]) * w[k];
+                    sy += (p[2 * (i - k) + 1] + p[2 * (i + k) + 1]) * w[k];
+                    sw += 2 * w[k];
+                }
+                out[2 * i] = sx / sw;
+                out[2 * i + 1] = sy / sw;
+            }
+            return out;
+        }
 
         // Ramer–Douglas–Peucker: drop points that sit within eps of the line through their neighbours
         function simplify(p, eps) {
@@ -541,36 +586,24 @@
             return out;
         }
 
-        // Chaikin corner cutting (keeps both ends where they are)
-        function roundCorners(p) {
-            const n = p.length / 2;
-            if (n < 3) return p;
-            const out = [p[0], p[1]];
-            for (let i = 0; i < n - 1; i++) {
-                const x0 = p[2 * i], y0 = p[2 * i + 1], x1 = p[2 * i + 2], y1 = p[2 * i + 3];
-                out.push(0.75 * x0 + 0.25 * x1, 0.75 * y0 + 0.25 * y1, 0.25 * x0 + 0.75 * x1, 0.25 * y0 + 0.75 * y1);
-            }
-            out.push(p[2 * n - 2], p[2 * n - 1]);
-            return out;
-        }
-
         function finishSmoothing(s) {
             const lvl = s._lvl;
-            // The stabilized tip trails the pen a little: ease it in to where the pen actually lifted
+            // The stabilized tip trails the pen: ease it in to where the pen actually lifted
             if (s._rx != null) {
-                for (let i = 0; i < 6; i++) {
-                    s._sx += (s._rx - s._sx) * 0.5;
-                    s._sy += (s._ry - s._sy) * 0.5;
+                for (let i = 0; i < 8; i++) {
+                    s._sx += (s._rx - s._sx) * 0.45;
+                    s._sy += (s._ry - s._sy) * 0.45;
                     s.p.push(...toWorld(s._sx, s._sy));
                 }
                 s.p.push(...toWorld(s._rx, s._ry));
             }
-            if (s.p.length >= 8) {
-                let p = simplify(s.p, SMOOTH_EPS[lvl] / view.scale);
-                for (let k = 0; k < SMOOTH_PASSES[lvl]; k++) p = roundCorners(p);
-                s.p = p;
+            if (s.p.length >= 6) {
+                const h = 1.5 / view.scale;                          // one sample every 1.5 screen px
+                let p = resample(s.p, h);
+                p = gaussSmooth(p, smoothSigma(lvl) / 1.5);
+                s.p = simplify(p, 0.3 / view.scale);                 // drop points that add nothing
             }
-            for (const k of ['_sm', '_lvl', '_sx', '_sy', '_rx', '_ry', '_st']) delete s[k];
+            for (const k of ['_sm', '_lvl', '_sx', '_sy', '_ax', '_ay', '_rx', '_ry', '_st', '_R']) delete s[k];
         }
         const view = { ox: 0, oy: 0, scale: 1 };   // screen = world * scale + offset
 
@@ -1394,15 +1427,13 @@
             state.dash = !!on;
             dashSeg.querySelectorAll('button').forEach(b => b.classList.toggle('active', +b.dataset.dash === +state.dash));
         }
-        const smoothSeg = $('smoothSeg');
-        function setSmooth(lvl) {
-            state.smooth = clamp(Math.round(+lvl) || 0, 0, 3);
-            smoothSeg.querySelectorAll('button').forEach(b => b.classList.toggle('active', +b.dataset.smooth === state.smooth));
+        const smoothRange = $('smoothRange'), smoothValue = $('smoothValue');
+        function setSmooth(v) {
+            state.smooth = clamp(Math.round(+v) || 0, 0, 10);
+            smoothRange.value = state.smooth;
+            smoothValue.textContent = state.smooth ? state.smooth : 'Off';
         }
-        smoothSeg.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
-            setSmooth(b.dataset.smooth);
-            scheduleSave();
-        }));
+        smoothRange.addEventListener('input', () => { setSmooth(smoothRange.value); scheduleSave(); });
         const dashSeg = $('dashSeg');
         dashSeg.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
             setDash(b.dataset.dash === '1');
@@ -1479,9 +1510,10 @@
             if (SHAPES.has(tool) && state.dash) live.d = 1;
             if (SMOOTHABLE.has(tool) && state.smooth > 0) {
                 live._lvl = state.smooth;
-                live._sm = SMOOTH_TAU[state.smooth];
-                live._sx = live._rx = e.clientX;
-                live._sy = live._ry = e.clientY;
+                live._sm = smoothTau(state.smooth);
+                live._R = smoothString(state.smooth);
+                live._sx = live._rx = live._ax = e.clientX;
+                live._sy = live._ry = live._ay = e.clientY;
                 live._st = e.timeStamp;
             }
             lastShapeRect = null;
@@ -1505,10 +1537,14 @@
                         if (!(dt > 0)) dt = 4;       // some browsers give coalesced samples one shared time
                         dt = Math.min(dt, 50);
                         live._st = ev.timeStamp;
-                        const a = 1 - Math.exp(-dt / live._sm);
                         live._rx = sx; live._ry = sy;
-                        live._sx += (sx - live._sx) * a;
-                        live._sy += (sy - live._sy) * a;
+                        // pulled string: the anchor only moves once the pen is more than R away
+                        const dx = sx - live._ax, dy = sy - live._ay, d = Math.hypot(dx, dy);
+                        if (d > live._R) { const k = 1 - live._R / d; live._ax += dx * k; live._ay += dy * k; }
+                        // gentle glide from the anchor
+                        const a = 1 - Math.exp(-dt / live._sm);
+                        live._sx += (live._ax - live._sx) * a;
+                        live._sy += (live._ay - live._sy) * a;
                         sx = live._sx; sy = live._sy;
                     }
                     const [x, y] = toWorld(sx, sy);
@@ -2330,7 +2366,7 @@
         }
         function saveNow() {
             clearTimeout(saveTimer);
-            const head = JSON.stringify({ v: 2, view: { ...view }, grid: state.grid, snap: state.snap, dash: state.dash, smooth: state.smooth,
+            const head = JSON.stringify({ v: 2, view: { ...view }, grid: state.grid, snap: state.snap, dash: state.dash, smooth10: state.smooth,
                                           unitScale: state.unitScale, unit: state.unit, capGrid: state.capGrid });
             const text = head.slice(0, -1) + ',"strokes":[' + strokes.map(strokeJSON).join(',') + ']}';
             try { localStorage.setItem(SAVE_KEY, text); }
@@ -2355,7 +2391,7 @@
                 state.grid = data.grid === false ? 'off' : GRID_MODES.includes(data.grid) ? data.grid : 'dots';
                 state.snap = !!data.snap;
                 state.dash = !!data.dash;
-                if (data.smooth != null && isFinite(data.smooth)) state.smooth = clamp(Math.round(data.smooth), 0, 3);
+                if (data.smooth10 != null && isFinite(data.smooth10)) state.smooth = clamp(Math.round(data.smooth10), 0, 10);
                 if (isFinite(data.unitScale) && data.unitScale > 0) state.unitScale = data.unitScale;
                 if (typeof data.unit === 'string') state.unit = data.unit;
                 if (data.capGrid === false) state.capGrid = false;
@@ -2405,7 +2441,13 @@
                 return;
             }
             if (k === 'd') { setDash(!state.dash); toast(state.dash ? 'Dashed lines on (shapes & arrows)' : 'Solid lines'); scheduleSave(); return; }
-            if (k === 's') { setSmooth((state.smooth + 1) % 4); toast('Smoothing: ' + SMOOTH_NAMES[state.smooth]); scheduleSave(); return; }
+            if (k === 's') {                    // cycle Off → 3 → 6 → 10
+                const steps = [0, 3, 6, 10];
+                setSmooth(steps.find(v => v > state.smooth) ?? 0);
+                toast('Smoothing: ' + (state.smooth || 'Off'));
+                scheduleSave();
+                return;
+            }
             if (k === '[') { setSize(state.size - (state.size > 10 ? 5 : 1)); return; }
             if (k === ']') { setSize(state.size + (state.size >= 10 ? 5 : 1)); return; }
             if (TOOL_KEYS[k]) setTool(TOOL_KEYS[k]);
