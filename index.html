@@ -47,6 +47,7 @@
         #board.textc    { cursor: text; }
         #board.sel-move   { cursor: move; }
         #board.sel-resize { cursor: nwse-resize; }
+        #board.sel-rotate { cursor: grab; }
         #board.grab     { cursor: grab; }
         #board.grabbing { cursor: grabbing; }
 
@@ -399,6 +400,8 @@
     <div id="printArea"><img id="printImg" alt=""></div>
 
     <div class="selbar" id="selbar">
+        <button id="selRotLBtn" data-icon="rotl" title="Rotate 90° left"></button>
+        <button id="selRotRBtn" data-icon="rotr" title="Rotate 90° right"></button>
         <button id="selDupBtn" data-icon="copy"  title="Duplicate"></button>
         <button id="selDelBtn" data-icon="trash" title="Delete (Del)"></button>
     </div>
@@ -457,6 +460,8 @@
             grid_iso: '<path d="M12 3 2.5 20h19z"/><path d="M7.25 11.5h9.5M12 20l-4.75-8.5M12 20l4.75-8.5"/>',
             grid_off: '<g fill="currentColor" stroke="none" opacity="0.35"><circle cx="5" cy="5" r="1.6"/><circle cx="12" cy="5" r="1.6"/><circle cx="19" cy="5" r="1.6"/><circle cx="5" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/><circle cx="5" cy="19" r="1.6"/><circle cx="12" cy="19" r="1.6"/><circle cx="19" cy="19" r="1.6"/></g><path d="M4 4l16 16"/>',
             lasso: '<path d="M7 22a5 5 0 0 1-2-4"/><path d="M3.3 14A6.8 6.8 0 0 1 2 10c0-4.4 4.5-8 10-8s10 3.6 10 8-4.5 8-10 8a12 12 0 0 1-5-1"/><circle cx="5" cy="16" r="2"/>',
+            rotl: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+            rotr: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
             copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
             hand: '<path d="M18 11V6a2 2 0 0 0-4 0"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>',
             pen: '<path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.586 7.586"/><circle cx="11" cy="11" r="2"/>',
@@ -1006,7 +1011,11 @@
             selCtx.setTransform(1, 0, 0, 1, 0, 0);
             selCtx.clearRect(0, 0, selLayer.width, selLayer.height);
             applyView(selCtx);
-            for (const s of strokes) if (sel.set.has(s)) renderStroke(selCtx, s);
+            const rot = selDrag && selDrag.kind === 'rotate' && selDrag.a ? selDrag : null;
+            for (const s of strokes) {
+                if (!sel.set.has(s)) continue;
+                renderStroke(selCtx, rot ? rotateStroke(s, rot.cx, rot.cy, rot.a) : s);
+            }
             selCtx.setTransform(1, 0, 0, 1, 0, 0);
         }
 
@@ -1131,12 +1140,29 @@
                 const b = selScreenBox();
                 c.setTransform(dpr, 0, 0, dpr, 0, 0);
                 c.lineWidth = 1.5;
+                if (selDrag && selDrag.kind === 'rotate') {   // the box turns with the selection
+                    const mx = (b.x0 + b.x1) / 2, my = (b.y0 + b.y1) / 2;
+                    c.translate(mx, my);
+                    c.rotate(selDrag.a);
+                    c.translate(-mx, -my);
+                }
                 c.setLineDash([5, 4]);
                 c.strokeRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
                 c.setLineDash([]);
                 c.fillStyle = '#ffffff';
-                c.fillRect(b.x1 - 5, b.y1 - 5, 10, 10);   // resize handle
-                c.strokeRect(b.x1 - 5, b.y1 - 5, 10, 10);
+                if (!selDrag || selDrag.kind !== 'rotate') {
+                    c.fillRect(b.x1 - 5, b.y1 - 5, 10, 10);   // resize handle
+                    c.strokeRect(b.x1 - 5, b.y1 - 5, 10, 10);
+                }
+                const h = rotHandle(b);                        // rotate handle on a little stalk
+                c.beginPath();
+                c.moveTo(h.x, b.y0);
+                c.lineTo(h.x, h.y + ROT_R);
+                c.stroke();
+                c.beginPath();
+                c.arc(h.x, h.y, ROT_R, 0, Math.PI * 2);
+                c.fill();
+                c.stroke();
             }
             if (capBox) {                // area capture: dim everything outside the box
                 const x0 = Math.min(capBox.x0, capBox.x1), y0 = Math.min(capBox.y0, capBox.y1);
@@ -1183,8 +1209,10 @@
                         s._done = n - 1;
                     }
                 }
+                if (selDrag && selDrag.kind === 'rotate' && selDrag.stale) { renderSelLayer(); selDrag.stale = false; }
                 if (dirty) { paint(dirty === 'all' ? null : dirty); dirty = null; updateSelBar(); }
-                showMeasure(live && SHAPES.has(live.t) ? live : null);
+                if (selDrag && selDrag.kind === 'rotate') showAngle(selDrag);
+                else showMeasure(live && SHAPES.has(live.t) ? live : null);
                 if (cursorPos) {
                     cursor.style.transform = `translate(${cursorPos.x}px, ${cursorPos.y}px) translate(-50%, -50%)`;
                     cursorPos = null;
@@ -1213,6 +1241,15 @@
             }
             const area = (w / GRID * state.unitScale) * (h / GRID * state.unitScale);
             return `${fmtLen(w)} × ${fmtLen(h)}  ·  ${area.toFixed(2)} ${state.unit}²`;
+        }
+        function showAngle(d) {
+            let deg = Math.round(d.a * 180 / Math.PI * 10) / 10;
+            deg = ((deg + 180) % 360 + 360) % 360 - 180;           // show −180…180
+            measureEl.textContent = `↻ ${deg === 0 ? 0 : deg}°`;
+            measureEl.style.display = 'block';
+            const mw = measureEl.offsetWidth, mh = measureEl.offsetHeight;
+            const x = clamp(d.px + 18, 8, W - mw - 8), y = clamp(d.py + 18, 8, H - mh - 8);
+            measureEl.style.transform = `translate(${x}px, ${y}px)`;
         }
         function showMeasure(s) {
             const n = s ? s.p.length : 0;
@@ -1488,7 +1525,7 @@
             const hand = state.tool === 'hand' || spaceHeld;
             const shape = SHAPES.has(state.tool) || state.tool === 'lasso' || capPending || mode === 'capture';
             const text = state.tool === 'text' && !shape;
-            if (state.tool !== 'lasso' || hand || shape) board.classList.remove('sel-move', 'sel-resize');
+            if (state.tool !== 'lasso' || hand || shape) board.classList.remove('sel-move', 'sel-resize', 'sel-rotate');
             board.classList.toggle('grabbing', panning);
             board.classList.toggle('grab', hand && !panning);
             board.classList.toggle('shape', !hand && !panning && shape);
@@ -1601,7 +1638,7 @@
         let lasso = null;           // { pts: [x,y,…] world, add, sx, sy }
         let clipboard = null;
         let recolorUndoFor = null;  // one undo step per recolor session, not one per slider tick
-        let lassoHinted = false, selHinted = false;
+        let lassoHinted = false, selHinted = false, rotHinted = false;
         const selbar = $('selbar');
 
         const busy = () => mode === 'draw' || mode === 'lasso' || mode === 'sel' || mode === 'capture';
@@ -1634,9 +1671,40 @@
                      x1: x1 * view.scale + view.ox, y1: y1 * view.scale + view.oy };
         }
 
-        function selHit(sx, sy) {        // what's under a screen point: 'scale' handle, 'move' box, or null
+        // ---------- Rotation ----------
+        // Strokes made of points (pen, pencil, highlighter, eraser, lines, arrows) really turn.
+        // Rectangles, ellipses and text stay upright but travel around with the rest.
+        const ROT_R = 7, ROT_GAP = 26;   // handle radius and its distance above the box, screen px
+        const UPRIGHT = new Set(['rect', 'ellipse', 'text']);
+        const rotHandle = b => ({ x: (b.x0 + b.x1) / 2, y: b.y0 - ROT_GAP });
+
+        function rotateStroke(s, cx, cy, a) {
+            const cs = Math.cos(a), sn = Math.sin(a);
+            const R = (x, y) => [cx + (x - cx) * cs - (y - cy) * sn, cy + (x - cx) * sn + (y - cy) * cs];
+            if (!UPRIGHT.has(s.t)) {
+                let src = s;
+                if (STRAIGHT.has(s.t) && s.sh) {     // bake in a Shift-snapped angle first
+                    const g = shapeGeom(s);
+                    src = cloneStroke(s, { p: [g.ax, g.ay, g.ax + g.dx, g.ay + g.dy], sh: false });
+                }
+                return transformStroke(src, R);
+            }
+            const mx = (s.bb.x0 + s.bb.x1) / 2, my = (s.bb.y0 + s.bb.y1) / 2;
+            const [nx, ny] = R(mx, my);
+            return transformStroke(s, (x, y) => [x + nx - mx, y + ny - my]);
+        }
+
+        function rotateSelection(a) {
+            if (!sel) return;
+            const b = sel.bb, cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+            editSelection(s => rotateStroke(s, cx, cy, a));
+        }
+
+        function selHit(sx, sy) {        // what's under a screen point: 'rotate'/'scale' handle, 'move' box, or null
             if (!sel) return null;
             const b = selScreenBox();
+            const h = rotHandle(b);
+            if (Math.hypot(sx - h.x, sy - h.y) <= ROT_R + 8) return 'rotate';
             if (Math.abs(sx - b.x1) <= 10 && Math.abs(sy - b.y1) <= 10) return 'scale';
             if (sx >= b.x0 - 4 && sx <= b.x1 + 4 && sy >= b.y0 - 4 && sy <= b.y1 + 4) return 'move';
             return null;
@@ -1648,7 +1716,7 @@
             selbar.style.display = 'flex';
             const bw = selbar.offsetWidth, bh = selbar.offsetHeight;
             const left = clamp((b.x0 + b.x1) / 2 - bw / 2, 8, W - bw - 8);
-            let top = b.y0 - bh - 12;
+            let top = b.y0 - ROT_GAP - ROT_R - bh - 10;     // above the rotate handle
             if (top < 8) top = Math.min(b.y1 + 14, H - bh - 8);
             selbar.style.left = left + 'px';
             selbar.style.top = top + 'px';
@@ -1808,6 +1876,8 @@
             return true;
         }
 
+        $('selRotLBtn').addEventListener('click', () => rotateSelection(-Math.PI / 2));
+        $('selRotRBtn').addEventListener('click', () => rotateSelection(Math.PI / 2));
         selbar.querySelector('#selDupBtn').addEventListener('click', () => { if (sel) pasteStrokes(ordered(sel.set)); });
         selbar.querySelector('#selDelBtn').addEventListener('click', deleteSelection);
         $('selDupBtn').title = `Duplicate (${MOD}+D)`;
@@ -1815,6 +1885,19 @@
         function startSelectGesture(e) {
             const [wx, wy] = toWorld(e.clientX, e.clientY);
             const hit = !e.shiftKey && selHit(e.clientX, e.clientY);
+            if (hit === 'rotate') {
+                const b = sel.bb, cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+                selDrag = { kind: 'rotate', cx, cy, a0: Math.atan2(wy - cy, wx - cx), a: 0, stale: true,
+                            px: e.clientX, py: e.clientY, x: wx, y: wy, dx: 0, dy: 0, k: 1,
+                            ax: b.x0, ay: b.y0, bw: 1, bh: 1 };
+                mode = 'sel';
+                if (!rotHinted && [...sel.set].some(s => UPRIGHT.has(s.t))) {
+                    rotHinted = true;
+                    toast('Rectangles, ellipses and text move along but stay upright', 3000);
+                }
+                requestRender(true);
+                return;
+            }
             if (hit) {
                 const b = sel.bb;
                 selDrag = { kind: hit, x: wx, y: wy, dx: 0, dy: 0, k: 1,
@@ -1865,6 +1948,22 @@
         function updateSelDrag(e) {
             const [wx, wy] = toWorld(e.clientX, e.clientY);
             const d = selDrag;
+            if (d.kind === 'rotate') {
+                let a = Math.atan2(wy - d.cy, wx - d.cx) - d.a0;
+                a = Math.atan2(Math.sin(a), Math.cos(a));            // −π…π
+                const step = Math.PI / 12;                            // 15°
+                if (e.shiftKey || state.snap) a = Math.round(a / step) * step;   // Shift or magnet: 15° steps
+                else {                                                // otherwise gently catch 0/45/90…
+                    const q = Math.PI / 4, near = Math.round(a / q) * q;
+                    if (Math.abs(a - near) < 3 * Math.PI / 180) a = near;
+                }
+                d.a = a;
+                d.px = e.clientX; d.py = e.clientY;
+                d.stale = true;
+                markDirty('all');
+                requestRender();
+                return;
+            }
             if (d.kind === 'move') {
                 d.dx = wx - d.x;
                 d.dy = wy - d.y;
@@ -1881,7 +1980,10 @@
             const d = selDrag;
             selDrag = null;
             mode = null;
-            if (!cancel && (d.dx || d.dy || d.k !== 1)) {
+            if (!cancel && d.kind === 'rotate') {
+                if (d.a) editSelection(s => rotateStroke(s, d.cx, d.cy, d.a));
+                else requestRender(true);
+            } else if (!cancel && (d.dx || d.dy || d.k !== 1)) {
                 const f = dragMap(d);
                 editSelection(s => transformStroke(s, f, d.k));
             } else {
@@ -2250,6 +2352,7 @@
                 const h = selHit(e.clientX, e.clientY);
                 board.classList.toggle('sel-move', h === 'move');
                 board.classList.toggle('sel-resize', h === 'scale');
+                board.classList.toggle('sel-rotate', h === 'rotate');
             }
 
             if (mode === 'pinch') {
