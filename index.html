@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -310,6 +309,16 @@
             white-space: nowrap;
         }
         .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+        /* ---------- Drag-and-drop hint ---------- */
+        #dropHint {
+            position: fixed; inset: 10px; z-index: 25; pointer-events: none; display: none;
+            place-items: center; border: 3px dashed var(--accent); border-radius: 16px;
+            background: rgba(37, 99, 235, 0.06); color: var(--accent);
+            font: 600 1.1rem/1.3 system-ui, -apple-system, sans-serif;
+        }
+        #dropHint.show { display: grid; }
+        #pasteCatcher { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
     </style>
 </head>
 <body>
@@ -407,6 +416,8 @@
     </div>
 
     <div class="toast" id="toast"></div>
+    <div id="dropHint">Drop images or PDFs to add them</div>
+    <div id="pasteCatcher" contenteditable="true" aria-hidden="true" tabindex="-1"></div>
     <div id="perf" style="position:fixed;top:12px;right:12px;z-index:30;display:none;font:12px/1.5 ui-monospace,monospace;background:#111827;color:#fff;padding:8px 10px;border-radius:8px;white-space:pre;pointer-events:none"></div>
 
     <script>
@@ -714,6 +725,7 @@
             const n = { t: s.t, c: s.c, s: s.s, sh: s.sh, p: s.p };
             if (s.d) n.d = 1;
             if (s.t === 'text') { n.txt = s.txt; n.fs = s.fs; }
+            if (s.t === 'image') { n.id = s.id; n.w = s.w; n.h = s.h; if (s.pg) n.pg = 1; }
             Object.assign(n, over);
             n.bb = bbox(n);
             return n;
@@ -725,6 +737,7 @@
                 const m = textSize(s);
                 return { x0: s.p[0] - 2, y0: s.p[1] - 2, x1: s.p[0] + m.w + 2, y1: s.p[1] + m.h + 2 };
             }
+            if (s.t === 'image') return { x0: s.p[0], y0: s.p[1], x1: s.p[0] + s.w, y1: s.p[1] + s.h };
             if (SHAPES.has(s.t)) {
                 const g = shapeGeom(s);
                 x0 = Math.min(g.ax, g.ax + g.dx); x1 = Math.max(g.ax, g.ax + g.dx);
@@ -884,6 +897,9 @@
                     tracePath(c, s.p);
                     c.stroke();
                     break;
+                case 'image':
+                    drawImageStroke(c, s);
+                    break;
                 case 'text': {
                     if (s._hidden) break;               // being edited right now
                     c.fillStyle = s.c;
@@ -906,11 +922,232 @@
             }
         }
 
+        // The paper layer: white, grid, then pictures. Ink lives on its own layer above, so
+        // pictures always sit under your drawing and the eraser never rubs them out.
         function drawGrid() {
             bgCtx.setTransform(1, 0, 0, 1, 0, 0);
             bgCtx.fillStyle = '#ffffff';
             bgCtx.fillRect(0, 0, bg.width, bg.height);
             paintGrid(bgCtx, dpr * view.scale, dpr * view.ox, dpr * view.oy, bg.width, bg.height, dpr);
+            const vr = visibleRect();
+            applyView(bgCtx);
+            for (const s of strokes) {
+                if (s.t !== 'image' || !intersects(s.bb, vr)) continue;
+                if (selDrag && sel && sel.set.has(s)) continue;   // being dragged: drawn on the selection layer
+                renderStroke(bgCtx, s);
+            }
+            bgCtx.setTransform(1, 0, 0, 1, 0, 0);
+        }
+
+        // ---------- Pictures (pasted or dropped images, PDF pages) ----------
+        // The picture data lives in the browser's database (IndexedDB), which has room for
+        // photos; the board's normal autosave only keeps a reference to each picture.
+        const imgCache = new Map();     // id → { img, ready, missing }
+        const IS_TOUCH = navigator.maxTouchPoints > 1;
+        const IMG_CAP = IS_TOUCH ? 2500 : 4000;       // longest side kept, pixels
+        const PAGE_PX = IS_TOUCH ? 1700 : 2400;       // PDF page width, pixels
+        const MAX_PAGES = IS_TOUCH ? 20 : 40;
+
+        let dbPromise = null;
+        function db() {
+            if (!dbPromise) dbPromise = new Promise((res, rej) => {
+                const rq = indexedDB.open('stuboard-images', 1);
+                rq.onupgradeneeded = () => rq.result.createObjectStore('images');
+                rq.onsuccess = () => res(rq.result);
+                rq.onerror = () => rej(rq.error);
+            });
+            return dbPromise;
+        }
+        async function dbDo(mode, fn) {
+            const d = await db();
+            return new Promise((res, rej) => {
+                const tx = d.transaction('images', mode);
+                const rq = fn(tx.objectStore('images'));
+                tx.oncomplete = () => res(rq && rq.result);
+                tx.onerror = () => rej(tx.error);
+            });
+        }
+        const dbPut = (id, blob) => dbDo('readwrite', st => st.put(blob, id));
+        const dbGet = id => dbDo('readonly', st => st.get(id));
+
+        function loadImg(blob) {
+            return new Promise((res, rej) => {
+                const url = URL.createObjectURL(blob);
+                const im = new Image();
+                im.onload = () => { res(im); setTimeout(() => URL.revokeObjectURL(url), 1000); };
+                im.onerror = () => { URL.revokeObjectURL(url); rej(new Error('bad image')); };
+                im.src = url;
+            });
+        }
+
+        function ensureImage(id) {
+            if (imgCache.has(id)) return;
+            const e = { img: null, ready: false, missing: false };
+            imgCache.set(id, e);
+            dbGet(id).then(blob => blob ? loadImg(blob) : null).then(im => {
+                if (im) { e.img = im; e.ready = true; } else e.missing = true;
+                requestRender(true);
+            }).catch(() => { e.missing = true; requestRender(true); });
+        }
+
+        function drawImageStroke(c, s) {
+            const e = imgCache.get(s.id);
+            if (e && e.ready) {
+                c.imageSmoothingEnabled = true;
+                c.imageSmoothingQuality = 'high';
+                c.drawImage(e.img, s.p[0], s.p[1], s.w, s.h);
+                if (s.pg) {                                 // PDF pages get a thin edge, so white pages show on the white board
+                    const m = c.getTransform();
+                    c.strokeStyle = '#cbd5e1';
+                    c.lineWidth = dpr / (Math.hypot(m.a, m.b) || 1);
+                    c.strokeRect(s.p[0], s.p[1], s.w, s.h);
+                }
+                return;
+            }
+            if (!e) ensureImage(s.id);
+            c.fillStyle = '#f3f4f6';                      // placeholder while loading (or if lost)
+            c.fillRect(s.p[0], s.p[1], s.w, s.h);
+            c.strokeStyle = '#d1d5db';
+            c.lineWidth = 1 / view.scale;
+            c.strokeRect(s.p[0], s.p[1], s.w, s.h);
+        }
+
+        const newId = () => 'img_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        const canvasBlob = (cv, type, q) => new Promise(res => cv.toBlob(res, type, q));
+
+        // Keep a picture: shrink it if huge, store it, put it in the cache. Returns { id, pw, ph }
+        async function storePicture(src, blob, type) {
+            let pw = src.naturalWidth || src.width, ph = src.naturalHeight || src.height;
+            let img = src;
+            const k = Math.min(1, IMG_CAP / Math.max(pw, ph));
+            if (k < 1 || !blob || !/^image\/(png|jpeg|webp|gif)$/.test(type)) {
+                const cv = document.createElement('canvas');
+                cv.width = Math.max(1, Math.round(pw * k));
+                cv.height = Math.max(1, Math.round(ph * k));
+                const cx = cv.getContext('2d');
+                cx.imageSmoothingQuality = 'high';
+                cx.drawImage(src, 0, 0, cv.width, cv.height);
+                const outType = type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
+                blob = await canvasBlob(cv, outType, 0.9);
+                pw = cv.width; ph = cv.height;
+                img = cv;
+            }
+            const id = newId();
+            imgCache.set(id, { img, ready: true, missing: false });
+            dbPut(id, blob).catch(() => toast('Couldn’t save the picture in this browser — it won’t survive a reload'));
+            return { id, pw, ph };
+        }
+
+        // Screen point → where a new picture's centre goes (drop point, or the middle of the screen)
+        function placeAt(at) { return at ? toWorld(at.x, at.y) : toWorld(W / 2, H / 2); }
+
+        async function addImageFile(file, at) {
+            let im;
+            try { im = await loadImg(file); }
+            catch (err) { toast('That image couldn’t be opened'); return; }
+            const { id, pw, ph } = await storePicture(im, file, file.type);
+            // natural on-screen size (screenshots come in at 1:1), shrunk to fit 70% of the view
+            const base = 1 / (window.devicePixelRatio || 1);
+            let w = pw * base, h = ph * base;
+            const fit = Math.min(1, (0.7 * W / view.scale) / w, (0.7 * H / view.scale) / h);
+            w *= fit; h *= fit;
+            const [cx, cy] = placeAt(at);
+            commitText();
+            pushUndo();
+            const s = { t: 'image', c: '#000', s: 1, sh: false, p: [cx - w / 2, cy - h / 2], w, h, id };
+            s.bb = bbox(s);
+            strokes.push(s);
+            requestRender(true);
+            scheduleSave();
+            toast('Picture added — draw on it, or use the lasso to move or resize it', 3000);
+        }
+
+        // ---------- PDF pages ----------
+        const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+        let pdfjsPromise = null;
+        function loadPdfJs() {
+            if (!pdfjsPromise) pdfjsPromise = new Promise((res, rej) => {
+                const sc = document.createElement('script');
+                sc.src = PDFJS + 'pdf.min.js';
+                sc.onload = () => {
+                    window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
+                    res(window.pdfjsLib);
+                };
+                sc.onerror = () => { pdfjsPromise = null; rej(new Error('pdf.js')); };
+                document.head.appendChild(sc);
+            });
+            return pdfjsPromise;
+        }
+
+        let importing = false;
+        async function addPdfFile(file, at) {
+            if (importing) { toast('Still adding the last PDF…'); return; }
+            importing = true;
+            toast('Opening PDF…', 20000);
+            try {
+                let lib;
+                try { lib = await loadPdfJs(); }
+                catch (err) { toast('Couldn’t load the PDF reader — check the internet connection', 4000); return; }
+                let doc;
+                try { doc = await lib.getDocument({ data: await file.arrayBuffer() }).promise; }
+                catch (err) { toast('That PDF couldn’t be opened (it may be password-protected)', 4000); return; }
+
+                const n = Math.min(doc.numPages, MAX_PAGES);
+                const vr = visibleRect();
+                let left = null, top = null, first = null;
+                commitText();
+                pushUndo();
+                for (let i = 1; i <= n; i++) {
+                    toast(`Adding page ${i} of ${n}…`, 20000);
+                    const page = await doc.getPage(i);
+                    const vp1 = page.getViewport({ scale: 1 });
+                    const w = vp1.width * 4 / 3, h = vp1.height * 4 / 3;     // points → board units
+                    const k = Math.min(PAGE_PX / vp1.width, IMG_CAP / Math.max(vp1.width, vp1.height));
+                    const vp = page.getViewport({ scale: k });
+                    const cv = document.createElement('canvas');
+                    cv.width = Math.ceil(vp.width);
+                    cv.height = Math.ceil(vp.height);
+                    const cx = cv.getContext('2d');
+                    cx.fillStyle = '#ffffff';
+                    cx.fillRect(0, 0, cv.width, cv.height);
+                    await page.render({ canvasContext: cx, viewport: vp }).promise;
+                    const blob = await canvasBlob(cv, 'image/png');
+                    const id = newId();
+                    imgCache.set(id, { img: cv, ready: true, missing: false });
+                    dbPut(id, blob).catch(() => {});
+                    if (left === null) {
+                        const [px, py] = at ? placeAt(at) : [(vr.x0 + vr.x1) / 2, vr.y0 + 40 / view.scale + h / 2];
+                        left = px - w / 2;
+                        top = py - h / 2;
+                    }
+                    const s = { t: 'image', c: '#000', s: 1, sh: false, p: [left, top], w, h, id, pg: 1 };
+                    s.bb = bbox(s);
+                    strokes.push(s);
+                    if (!first) first = s;
+                    top += h + 32;
+                    requestRender(true);
+                }
+                scheduleSave();
+                if (first) {             // show the first page nicely
+                    const b = first.bb, pw = b.x1 - b.x0, ph = b.y1 - b.y0;
+                    const scale = clamp(Math.min((W - 160) / pw, (H - 60) / ph), MIN_ZOOM, 2);
+                    animateTo({ scale, ox: W / 2 - (b.x0 + pw / 2) * scale, oy: 30 - b.y0 * scale });
+                }
+                toast(doc.numPages > n ? `Added the first ${n} of ${doc.numPages} pages` :
+                      `Added ${n} page${n > 1 ? 's' : ''} — draw on them, or use the lasso to move them`, 3500);
+            } finally {
+                importing = false;
+            }
+        }
+
+        function addFiles(files, at) {
+            let any = false;
+            for (const f of files) {
+                if (!f) continue;
+                if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '')) { addPdfFile(f, at); any = true; }
+                else if (/^image\//.test(f.type)) { addImageFile(f, at); any = true; }
+            }
+            return any;
         }
 
         // Draws the current grid in device pixels. z = pixels per world unit, (ox, oy) = where world
@@ -1003,7 +1240,7 @@
             cacheCtx.clearRect(0, 0, cache.width, cache.height);
             applyView(cacheCtx);
             // While a selection is being dragged, it lives on its own layer instead
-            renderAll(cacheCtx, selDrag ? strokes.filter(s => !sel.set.has(s)) : strokes, visibleRect());
+            renderAll(cacheCtx, strokes.filter(s => s.t !== 'image' && !(selDrag && sel.set.has(s))), visibleRect());
             cacheCtx.setTransform(1, 0, 0, 1, 0, 0);
         }
 
@@ -1675,7 +1912,7 @@
         // Strokes made of points (pen, pencil, highlighter, eraser, lines, arrows) really turn.
         // Rectangles, ellipses and text stay upright but travel around with the rest.
         const ROT_R = 7, ROT_GAP = 26;   // handle radius and its distance above the box, screen px
-        const UPRIGHT = new Set(['rect', 'ellipse', 'text']);
+        const UPRIGHT = new Set(['rect', 'ellipse', 'text', 'image']);
         const rotHandle = b => ({ x: (b.x0 + b.x1) / 2, y: b.y0 - ROT_GAP });
 
         function rotateStroke(s, cx, cy, a) {
@@ -1725,7 +1962,7 @@
         // Points along a stroke's visible outline (shapes are filled in so a lasso can judge them)
         function outline(s) {
             let corners;
-            if (s.t === 'text') {
+            if (s.t === 'text' || s.t === 'image') {
                 const b = s.bb;
                 corners = [b.x0, b.y0, b.x1, b.y0, b.x1, b.y1, b.x0, b.y1, b.x0, b.y0];
                 return densify(corners);
@@ -1790,7 +2027,7 @@
                 const s = strokes[i];
                 if (s.t === 'eraser' || s._hidden) continue;
                 const b = s.bb;
-                if (s.t === 'text') {
+                if (s.t === 'text' || s.t === 'image') {
                     if (x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1) return s;
                     continue;
                 }
@@ -1815,6 +2052,7 @@
             if (k !== 1) {
                 over.s = Math.max(0.5, Math.round(s.s * k * 10) / 10);
                 if (s.t === 'text') over.fs = Math.max(4, Math.round(s.fs * k * 10) / 10);
+                if (s.t === 'image') { over.w = s.w * k; over.h = s.h * k; over.s = 1; }
             }
             return cloneStroke(s, over);
         }
@@ -1842,7 +2080,7 @@
             const keep = recolorUndoFor === sel;
             if (!keep) pushUndo();
             editSelection(s => {
-                if (s.t === 'eraser' || s.c === color) return s;
+                if (s.t === 'eraser' || s.t === 'image' || s.c === color) return s;
                 return cloneStroke(s, { c: color });
             }, false);
             recolorUndoFor = sel;
@@ -1893,7 +2131,7 @@
                 mode = 'sel';
                 if (!rotHinted && [...sel.set].some(s => UPRIGHT.has(s.t))) {
                     rotHinted = true;
-                    toast('Rectangles, ellipses and text move along but stay upright', 3000);
+                    toast('Rectangles, ellipses, text and pictures move along but stay upright', 3000);
                 }
                 requestRender(true);
                 return;
@@ -2087,13 +2325,16 @@
             ink.width = w; ink.height = h;
             const ic = ink.getContext('2d');
             ic.setTransform(px, 0, 0, px, -r.x0 * px, -r.y0 * px);
-            renderAll(ic, strokes, r);
+            renderAll(ic, strokes.filter(s => s.t !== 'image'), r);
             const out = document.createElement('canvas');
             out.width = w; out.height = h;
             const oc = out.getContext('2d');
             oc.fillStyle = '#ffffff';
             oc.fillRect(0, 0, w, h);
             if (state.capGrid) paintGrid(oc, px, -r.x0 * px, -r.y0 * px, w, h, dens);
+            oc.setTransform(px, 0, 0, px, -r.x0 * px, -r.y0 * px);       // pictures, under the ink
+            renderAll(oc, strokes.filter(s => s.t === 'image'), r);
+            oc.setTransform(1, 0, 0, 1, 0, 0);
             oc.drawImage(ink, 0, 0);
             return out;
         }
@@ -2465,6 +2706,7 @@
             const o = { t: s.t, c: s.c, s: s.s, sh: s.sh ? 1 : 0, p: s.p.map(n => Math.round(n * 10) / 10) };
             if (s.d) o.d = 1;
             if (s.t === 'text') { o.txt = s.txt; o.fs = s.fs; }
+            if (s.t === 'image') { o.id = s.id; o.w = Math.round(s.w * 10) / 10; o.h = Math.round(s.h * 10) / 10; if (s.pg) o.pg = 1; }
             return (s._json = JSON.stringify(o));
         }
         function saveNow() {
@@ -2486,6 +2728,7 @@
                     const s = { t: o.t, c: o.c, s: o.s, sh: !!o.sh, p: o.p };
                     if (o.d) s.d = 1;
                     if (o.t === 'text') { s.txt = String(o.txt || ''); s.fs = +o.fs || 20; }
+                    if (o.t === 'image') { s.id = String(o.id); s.w = +o.w || 100; s.h = +o.h || 100; if (o.pg) s.pg = 1; }
                     s.bb = bbox(s);
                     return s;
                 });
@@ -2499,6 +2742,89 @@
                 if (typeof data.unit === 'string') state.unit = data.unit;
                 if (data.capGrid === false) state.capGrid = false;
             } catch (err) { /* ignore a corrupt save */ }
+        }
+
+        // ---------- Paste & drag-and-drop pictures and PDFs ----------
+        // Ctrl/⌘+V: browsers only hand a pasted picture to the page through a real "paste"
+        // event, and some (Safari) only send it to something editable. So on Ctrl/⌘+V we
+        // briefly focus a hidden editable box to receive it. If the clipboard has no picture
+        // or PDF, it falls back to pasting copied strokes, as before.
+        const pasteCatcher = $('pasteCatcher');
+        const CLIP_MARK = '\u2063stuboard-strokes';
+        let pasteTimer = null;
+
+        // After copying strokes, put a marker on the system clipboard so an older copied
+        // picture there doesn't win over the strokes on the next paste
+        function markClipboard() {
+            try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(CLIP_MARK).catch(() => {}); }
+            catch (err) { /* ignore */ }
+        }
+
+        function catchPaste() {
+            if (busy()) return;
+            try { pasteCatcher.focus({ preventScroll: true }); } catch (err) { pasteCatcher.focus(); }
+            clearTimeout(pasteTimer);
+            pasteTimer = setTimeout(() => {          // no paste event came: paste strokes the old way
+                pasteCatcher.blur();
+                pasteCatcher.textContent = '';
+                pasteStrokes(clipboard);
+            }, 300);
+        }
+
+        window.addEventListener('paste', e => {
+            const t = e.target;
+            if (t !== pasteCatcher && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT')) return;   // typing a label
+            e.preventDefault();
+            clearTimeout(pasteTimer);
+            pasteCatcher.blur();
+            pasteCatcher.textContent = '';
+            if (busy()) return;
+            const cd = e.clipboardData;
+            const files = [];
+            if (cd) {
+                for (const it of cd.items || []) if (it.kind === 'file') files.push(it.getAsFile());
+                if (!files.length && cd.files) files.push(...cd.files);
+            }
+            if (addFiles(files, null)) return;
+            pasteStrokes(clipboard);
+        });
+
+        let dragDepth = 0;
+        const dropHint = $('dropHint');
+        const hasFiles = e => e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
+        window.addEventListener('dragenter', e => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            dragDepth++;
+            dropHint.classList.add('show');
+        });
+        window.addEventListener('dragover', e => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+        });
+        window.addEventListener('dragleave', e => {
+            if (!hasFiles(e)) return;
+            if (--dragDepth <= 0) { dragDepth = 0; dropHint.classList.remove('show'); }
+        });
+        window.addEventListener('drop', e => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            dragDepth = 0;
+            dropHint.classList.remove('show');
+            const files = [...e.dataTransfer.files];
+            if (!addFiles(files, { x: e.clientX, y: e.clientY })) toast('Only pictures and PDFs can be added');
+        });
+
+        // Tidy the picture database: forget pictures no longer on the board (undo history
+        // doesn't survive a reload, so anything unreferenced at startup is safe to delete)
+        async function cleanupPictures() {
+            try {
+                const used = new Set(strokes.filter(s => s.t === 'image').map(s => s.id));
+                const keys = await dbDo('readonly', st => st.getAllKeys());
+                const stale = (keys || []).filter(k => !used.has(k));
+                if (stale.length) await dbDo('readwrite', st => { stale.forEach(k => st.delete(k)); return null; });
+            } catch (err) { /* ignore */ }
         }
 
         // ---------- Keyboard ----------
@@ -2517,9 +2843,9 @@
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
             if (mod && !busy()) {   // selection shortcuts
                 if (k === 'a') { e.preventDefault(); if (strokes.length) { setTool('lasso'); setSelection(new Set(strokes)); } return; }
-                if (k === 'c') { if (copySelection()) toast(`Copied — ${MOD}+V to paste`); return; }
-                if (k === 'x') { if (copySelection()) deleteSelection(); return; }
-                if (k === 'v') { pasteStrokes(clipboard); return; }
+                if (k === 'c') { if (copySelection()) { markClipboard(); toast(`Copied — ${MOD}+V to paste`); } return; }
+                if (k === 'x') { if (copySelection()) { markClipboard(); deleteSelection(); } return; }
+                if (k === 'v') { catchPaste(); return; }   // let the real paste through: it may carry a picture
                 if (k === 'd') { e.preventDefault(); if (sel) pasteStrokes(ordered(sel.set)); return; }
             }
             if (mod || e.altKey) return;
@@ -2585,6 +2911,7 @@
         if (!strokes.length) {
             setTimeout(() => toast('Scroll to zoom · hold Space and drag to pan', 4000), 400);
         }
+        setTimeout(cleanupPictures, 3000);
     </script>
 </body>
 </html>
