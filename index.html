@@ -155,6 +155,8 @@
             border-radius: 12px;
             box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
             display: none;
+            max-height: calc(100vh - 24px);
+            overflow-y: auto;
         }
         .popover.open { display: block; }
 
@@ -251,6 +253,7 @@
         .actions button:hover { background: var(--accent-soft); border-color: #bfdbfe; color: var(--accent); }
         .actions svg { width: 18px; height: 18px; }
         #exportPop { width: 248px; }
+        #popover { width: 236px; }
 
         /* ---------- Live measurement readout ---------- */
         .measure {
@@ -376,6 +379,23 @@
             <div class="seg" id="dashSeg">
                 <button data-dash="0" class="active">Solid</button>
                 <button data-dash="1">Dashed</button>
+            </div>
+        </div>
+        <div class="pop-section">
+            <div class="pop-label">Grid size</div>
+            <div class="seg" id="gridSizeSeg">
+                <button data-gs="0">S</button>
+                <button data-gs="1" class="active">M</button>
+                <button data-gs="2">L</button>
+                <button data-gs="3">XL</button>
+            </div>
+        </div>
+        <div class="pop-section">
+            <div class="pop-label">Bold line every <span class="hint">graph paper</span></div>
+            <div class="seg" id="majorSeg">
+                <button data-major="4">4</button>
+                <button data-major="5" class="active">5</button>
+                <button data-major="10">10</button>
             </div>
         </div>
         <div class="pop-section">
@@ -505,8 +525,10 @@
                             l: 'line', a: 'arrow', r: 'rect', o: 'ellipse', t: 'text' };
         const SHAPES = new Set(['line', 'arrow', 'rect', 'ellipse']);
         const STRAIGHT = new Set(['line', 'arrow']);
-        const GRID = 24;                                  // one grid square, in world units
-        const ISO_H = GRID * Math.sqrt(3) / 2;            // spacing of isometric grid columns
+        const GRID_SIZES = [12, 24, 40, 60];              // S, M, L, XL — one grid square, in world units
+        const GRID_SIZE_NAMES = ['Small', 'Medium', 'Large', 'Extra large'];
+        let GRID = 24;                                    // current grid square, in world units
+        let ISO_H = GRID * Math.sqrt(3) / 2;              // spacing of isometric grid columns
         const GRID_MODES = ['dots', 'graph', 'iso', 'off'];
         const GRID_NAMES = { dots: 'Dot grid', graph: 'Graph paper', iso: 'Isometric grid', off: 'No grid' };
         const FONT = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
@@ -518,7 +540,7 @@
         const MAX_LAYER_PIXELS = 5e6;
 
         const state = { tool: 'pen', color: '#111827', size: 5, grid: 'dots', snap: false, dash: false,
-                        unitScale: 1, unit: 'cm', capGrid: true, smooth: 5 };
+                        unitScale: 1, unit: 'cm', capGrid: true, smooth: 5, gridSize: 1, major: 5 };
 
         // ---------- Stroke smoothing (0 = off … 10 = max) ----------
         // Two stages:
@@ -1167,10 +1189,11 @@
                 c.fillStyle = '#d4d4d8';
                 for (let x = wrap(ox, step); x < cw; x += step)
                     for (let y = wrap(oy, step); y < ch; y += step) c.fillRect(x - d / 2, y - d / 2, d, d);
-            } else if (mode === 'graph') {             // graph paper: fine squares, darker every 5th line
+            } else if (mode === 'graph') {             // graph paper: fine squares, a darker line every Nth
+                const every = state.major;
                 let minor = GRID * z;
-                while (minor < 7 * dens) minor *= 5;
-                const major = minor * 5;
+                while (minor < 7 * dens) minor *= every;
+                const major = minor * every;
                 const lw = Math.max(1, Math.round(dens * 0.75));
                 const lines = (step, color, w) => {
                     c.fillStyle = color;
@@ -1209,7 +1232,7 @@
         function gridFactor() {
             const z = view.scale;
             let f = 1;
-            if (state.grid === 'graph') { while (GRID * z * f < 7) f *= 5; }
+            if (state.grid === 'graph') { while (GRID * z * f < 7) f *= state.major; }
             else if (state.grid === 'iso') { while (ISO_H * z * f < 10) f *= 2; }
             else { while (GRID * z * f < 14) f *= 2; }
             return f;
@@ -1575,6 +1598,34 @@
             gridBtn.title = `Grid: ${GRID_NAMES[state.grid]} — click to change (dots → graph paper → isometric → none)`;
             requestRender(true);
         }
+        // Grid size (S/M/L/XL) and how often graph paper gets a bold line. Existing drawings
+        // stay exactly where they are; snapping, measurements and captures follow the new grid.
+        const gridSizeSeg = $('gridSizeSeg'), majorSeg = $('majorSeg');
+        function setGridSize(i) {
+            state.gridSize = clamp(Math.round(+i) || 0, 0, GRID_SIZES.length - 1);
+            GRID = GRID_SIZES[state.gridSize];
+            ISO_H = GRID * Math.sqrt(3) / 2;
+            gridSizeSeg.querySelectorAll('button').forEach(b => b.classList.toggle('active', +b.dataset.gs === state.gridSize));
+            requestRender(true);
+        }
+        function setMajor(n) {
+            state.major = [4, 5, 10].includes(+n) ? +n : 5;
+            majorSeg.querySelectorAll('button').forEach(b => b.classList.toggle('active', +b.dataset.major === state.major));
+            requestRender(true);
+        }
+        gridSizeSeg.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+            setGridSize(b.dataset.gs);
+            if (state.grid === 'off') setGrid('dots');            // picking a size with no grid showing: show one
+            toast(`Grid: ${GRID_SIZE_NAMES[state.gridSize]}`);
+            scheduleSave();
+        }));
+        majorSeg.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+            setMajor(b.dataset.major);
+            if (state.grid !== 'graph') setGrid('graph');          // bold lines only show on graph paper
+            toast(`Graph paper: bold line every ${state.major} squares`);
+            scheduleSave();
+        }));
+
         function setSnap(on) {
             state.snap = !!on;
             snapBtn.classList.toggle('active', state.snap);
@@ -2711,7 +2762,7 @@
         }
         function saveNow() {
             clearTimeout(saveTimer);
-            const head = JSON.stringify({ v: 2, view: { ...view }, grid: state.grid, snap: state.snap, dash: state.dash, smooth10: state.smooth,
+            const head = JSON.stringify({ v: 2, view: { ...view }, grid: state.grid, snap: state.snap, dash: state.dash, smooth10: state.smooth, gridSize: state.gridSize, major: state.major,
                                           unitScale: state.unitScale, unit: state.unit, capGrid: state.capGrid });
             const text = head.slice(0, -1) + ',"strokes":[' + strokes.map(strokeJSON).join(',') + ']}';
             try { localStorage.setItem(SAVE_KEY, text); }
@@ -2738,6 +2789,8 @@
                 state.snap = !!data.snap;
                 state.dash = !!data.dash;
                 if (data.smooth10 != null && isFinite(data.smooth10)) state.smooth = clamp(Math.round(data.smooth10), 0, 10);
+                if (isFinite(data.gridSize)) state.gridSize = data.gridSize;
+                if (isFinite(data.major)) state.major = data.major;
                 if (isFinite(data.unitScale) && data.unitScale > 0) state.unitScale = data.unitScale;
                 if (typeof data.unit === 'string') state.unit = data.unit;
                 if (data.capGrid === false) state.capGrid = false;
@@ -2899,6 +2952,8 @@
         setSnap(state.snap);
         setDash(state.dash);
         setSmooth(state.smooth);
+        setGridSize(state.gridSize);
+        setMajor(state.major);
         unitScaleEl.value = state.unitScale;
         unitNameEl.value = state.unit;
         capGridEl.checked = state.capGrid;
